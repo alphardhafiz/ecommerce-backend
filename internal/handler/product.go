@@ -314,6 +314,37 @@ func (p *Product) DeleteImage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (p *Product) ReorderImages(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var productUUID pgtype.UUID
+	if err := productUUID.Scan(id); err != nil {
+		p.respondError(w, repository.ErrNotFound)
+		return
+	}
+
+	var req struct {
+		ImageIDs []string `json:"image_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST", nil)
+		return
+	}
+
+	images, err := p.svc.ReorderImages(r.Context(), id, req.ImageIDs)
+	if err != nil {
+		p.respondError(w, err)
+		return
+	}
+	data := make([]map[string]any, 0, len(images))
+	for i := range images {
+		data = append(data, productImagePayload(&images[i]))
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data":    data,
+	})
+}
+
 func productImagePayload(img *model.ProductImage) map[string]any {
 	return map[string]any{
 		"id":         img.ID,
@@ -354,6 +385,10 @@ func (p *Product) respondError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, repository.ErrImageNotFound) {
 		respondError(w, http.StatusNotFound, "Image not found", "IMAGE_NOT_FOUND", nil)
+		return
+	}
+	if errors.Is(err, repository.ErrImageOrderConflict) {
+		respondError(w, http.StatusConflict, "Product images changed. Reload the gallery and try again.", "IMAGE_ORDER_CONFLICT", nil)
 		return
 	}
 	if errors.Is(err, service.ErrStorageFailure) {

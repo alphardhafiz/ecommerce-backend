@@ -158,6 +158,7 @@ func main() {
 	mux.Handle("PATCH /admin/products/{id}/status", adminRequired(http.HandlerFunc(productHandler.UpdateStatus)))
 	mux.Handle("PATCH /admin/products/{id}/stock", adminRequired(http.HandlerFunc(productHandler.UpdateStock)))
 	mux.Handle("POST /admin/products/{id}/images", adminRequired(http.HandlerFunc(productHandler.UploadImage)))
+	mux.Handle("PUT /admin/products/{id}/images/order", adminRequired(http.HandlerFunc(productHandler.ReorderImages)))
 	mux.Handle("DELETE /admin/products/{id}/images/{imageId}", adminRequired(http.HandlerFunc(productHandler.DeleteImage)))
 
 	server := &http.Server{

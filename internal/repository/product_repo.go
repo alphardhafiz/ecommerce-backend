@@ -285,7 +285,7 @@ func (r *ProductRepo) findDetail(ctx context.Context, id string, includeInactive
 		`SELECT id, url, is_primary, display_order, created_at
 		 FROM product_images
 		 WHERE product_id = $1
-		 ORDER BY display_order, created_at`, id)
+		 ORDER BY display_order, created_at, id`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -322,14 +322,29 @@ func mapProductError(err error) error {
 }
 
 var ErrImageNotFound = errors.New("product image does not exist")
+var ErrImageOrderConflict = errors.New("product images changed")
 
-// CreateImage inserts a product image. The first image of a product becomes
-// is_primary=true; display_order increments automatically for stable order.
-// ponytail: a rare concurrent double-upload could both see "no images" and
-// both become primary — acceptable for a single-admin MVP; upgrade with a
-// partial unique index on is_primary if it ever matters.
+// Image writers lock the parent product first, so upload, deletion, reorder
+// and product soft deletion cannot update the same gallery concurrently.
+func lockProductImages(ctx context.Context, tx pgx.Tx, productID string) error {
+	var id string
+	err := tx.QueryRow(ctx,
+		`SELECT id FROM products WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, productID).Scan(&id)
+	return mapProductError(err)
+}
+
+// CreateImage appends an image, making it primary if the gallery was empty.
 func (r *ProductRepo) CreateImage(ctx context.Context, productID, url string) (*model.ProductImage, error) {
-	row := r.pool.QueryRow(ctx,
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockProductImages(ctx, tx, productID); err != nil {
+		return nil, err
+	}
+	row := tx.QueryRow(ctx,
 		`INSERT INTO product_images (product_id, url, display_order, is_primary)
 		 SELECT $1, $2,
 		        COALESCE((SELECT max(display_order)+1 FROM product_images WHERE product_id = $1), 0),
@@ -341,16 +356,20 @@ func (r *ProductRepo) CreateImage(ctx context.Context, productID, url string) (*
 	if err := row.Scan(&img.ID, &img.URL, &img.IsPrimary, &img.DisplayOrder, &img.CreatedAt); err != nil {
 		return nil, mapProductError(err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return img, nil
 }
 
-// FindImage returns an image belonging to the product (for ownership check
-// before delete).
+// FindImage returns an image belonging to a non-deleted product for the
+// service's ownership check before removing the storage object.
 func (r *ProductRepo) FindImage(ctx context.Context, productID, imageID string) (*model.ProductImage, error) {
 	row := r.pool.QueryRow(ctx,
-		`SELECT id, url, is_primary, display_order, created_at
-		 FROM product_images
-		 WHERE id = $1 AND product_id = $2`, imageID, productID)
+		`SELECT pi.id, pi.url, pi.is_primary, pi.display_order, pi.created_at
+		 FROM product_images pi
+		 JOIN products p ON p.id = pi.product_id
+		 WHERE pi.id = $1 AND pi.product_id = $2 AND p.deleted_at IS NULL`, imageID, productID)
 
 	img := &model.ProductImage{}
 	if err := row.Scan(&img.ID, &img.URL, &img.IsPrimary, &img.DisplayOrder, &img.CreatedAt); err != nil {
@@ -362,38 +381,109 @@ func (r *ProductRepo) FindImage(ctx context.Context, productID, imageID string) 
 	return img, nil
 }
 
-// DeleteImage removes the image row and, if it was the primary, promotes the
-// next image (lowest display_order/created_at) to primary — all in one
-// transaction. The storage object is removed by the service.
+func productImageIDs(ctx context.Context, tx pgx.Tx, productID string) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT id::text FROM product_images WHERE product_id = $1
+		 ORDER BY display_order, created_at, id`, productID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// setImageOrder updates positions and primary flags together. The deferred
+// unique constraint permits position swaps within the transaction.
+func setImageOrder(ctx context.Context, tx pgx.Tx, productID string, ids []string) ([]model.ProductImage, error) {
+	rows, err := tx.Query(ctx,
+		`WITH updated AS (
+		    UPDATE product_images AS image
+		    SET display_order = desired.position - 1,
+		        is_primary = (desired.position = 1)
+		    FROM unnest($2::uuid[]) WITH ORDINALITY AS desired(id, position)
+		    WHERE image.product_id = $1 AND image.id = desired.id
+		    RETURNING image.id, image.url, image.is_primary, image.display_order, image.created_at
+		 )
+		 SELECT id, url, is_primary, display_order, created_at
+		 FROM updated ORDER BY display_order`, productID, ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (model.ProductImage, error) {
+		var img model.ProductImage
+		err := row.Scan(&img.ID, &img.URL, &img.IsPrimary, &img.DisplayOrder, &img.CreatedAt)
+		return img, err
+	})
+}
+
+// ReorderImages replaces the full gallery order only if its membership still
+// matches the submitted IDs. A changed gallery must be reloaded by the admin.
+func (r *ProductRepo) ReorderImages(ctx context.Context, productID string, ids []string) ([]model.ProductImage, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockProductImages(ctx, tx, productID); err != nil {
+		return nil, err
+	}
+	current, err := productImageIDs(ctx, tx, productID)
+	if err != nil {
+		return nil, err
+	}
+	if len(current) != len(ids) {
+		return nil, ErrImageOrderConflict
+	}
+	remaining := make(map[string]struct{}, len(current))
+	for _, id := range current {
+		remaining[id] = struct{}{}
+	}
+	for _, id := range ids {
+		if _, ok := remaining[id]; !ok {
+			return nil, ErrImageOrderConflict
+		}
+		delete(remaining, id)
+	}
+
+	images, err := setImageOrder(ctx, tx, productID, ids)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return images, nil
+}
+
+// DeleteImage removes an image and compacts the remaining positions,
+// automatically promoting the first remaining image to primary.
 func (r *ProductRepo) DeleteImage(ctx context.Context, productID, imageID string) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	var wasPrimary bool
-	if err := tx.QueryRow(ctx,
-		`DELETE FROM product_images WHERE id = $1 AND product_id = $2 RETURNING is_primary`,
-		imageID, productID).Scan(&wasPrimary); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+	if err := lockProductImages(ctx, tx, productID); err != nil {
+		if errors.Is(err, ErrNotFound) {
 			return ErrImageNotFound
 		}
 		return err
 	}
-
-	if wasPrimary {
-		if _, err := tx.Exec(ctx,
-			`UPDATE product_images
-			 SET is_primary = true
-			 WHERE product_id = $1
-			   AND id = (SELECT id FROM product_images
-			             WHERE product_id = $1
-			             ORDER BY display_order, created_at
-			             LIMIT 1)`, productID); err != nil {
-			return err
-		}
+	tag, err := tx.Exec(ctx,
+		`DELETE FROM product_images WHERE id = $1 AND product_id = $2`, imageID, productID)
+	if err != nil {
+		return err
 	}
-
+	if tag.RowsAffected() == 0 {
+		return ErrImageNotFound
+	}
+	ids, err := productImageIDs(ctx, tx, productID)
+	if err != nil {
+		return err
+	}
+	if _, err := setImageOrder(ctx, tx, productID, ids); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }

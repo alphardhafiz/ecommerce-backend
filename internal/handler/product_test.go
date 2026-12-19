@@ -1015,7 +1015,7 @@ func TestProductDeleteImage(t *testing.T) {
 	prod := seedProduct(t, pool, "Produk Gambar", 10000, 5, nil)
 	defer pool.Exec(context.Background(), `DELETE FROM products WHERE id = $1`, prod.ID)
 
-	imgID := seedProductImage(t, pool, prod.ID, "https://img.example.com/x.png", false, 0)
+	imgID := seedProductImage(t, pool, prod.ID, "https://img.example.com/x.png", true, 0)
 	defer pool.Exec(context.Background(), `DELETE FROM product_images WHERE id = $1`, imgID)
 
 	adminEmail := "admin-img-del@example.com"

@@ -53,6 +53,7 @@ Pecahan task per fase mengikuti PRD §U (Development Roadmap). Sumber kebenaran:
 - [x] Upload image ke object storage (`internal/` client) + `POST/DELETE /admin/products/:id/images[/:imageId]` (validasi MIME/ukuran, rename UUID)
 - [x] Test: listing filter/sort, soft delete tidak muncul di publik
 - [x] T9: `GET /admin/products` + `GET /admin/products/:id` (list/detail aktif dan nonaktif, filter status, RBAC) (#56)
+- [x] T10: `PUT /admin/products/:id/images/order` (reorder, primary otomatis, migrasi urutan, concurrency dan invalidasi cache) (#57)
 
 **DoD (PRD §U.3):** admin kelola produk lengkap dengan gambar; user bisa browse & search.
 

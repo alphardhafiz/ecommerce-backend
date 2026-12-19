@@ -12,6 +12,7 @@ import (
 	"ecommerce/server/internal/cache"
 	"ecommerce/server/internal/model"
 	"ecommerce/server/internal/repository"
+	"ecommerce/server/internal/storage"
 )
 
 func newTestPool(t *testing.T) *pgxpool.Pool {
@@ -276,4 +277,68 @@ func TestProductAdminReadsDoNotUsePublicCache(t *testing.T) {
 	if _, err := svc.GetDetail(ctx, inactive.ID); !errors.Is(err, repository.ErrNotFound) {
 		t.Fatalf("public inactive detail err = %v, want ErrNotFound", err)
 	}
+}
+
+func TestProductImageMutationsInvalidateCache(t *testing.T) {
+	svc, cache := testProductServiceWithCache(t)
+	svc.WithStorage(storage.New("", "", "", ""))
+	ctx := context.Background()
+	product := seedServiceProduct(t, svc, "Image reorder cache test", 10000, 1)
+	t.Cleanup(func() {
+		if err := svc.products.SoftDelete(ctx, product.ID); err != nil {
+			t.Errorf("cleanup product: %v", err)
+		}
+	})
+	filter := ProductListFilter{Search: product.Name, Limit: 12}
+	t.Cleanup(func() {
+		if err := cache.Delete(ctx, productListKey(filter), productDetailKey(product.ID)); err != nil {
+			t.Errorf("cleanup cache: %v", err)
+		}
+	})
+
+	assertPrimary := func(id, url string, count int) {
+		t.Helper()
+		products, total, err := svc.List(ctx, filter)
+		if err != nil || total != 1 || len(products) != 1 {
+			t.Fatalf("list = %v, total=%d err=%v", products, total, err)
+		}
+		detail, err := svc.GetDetail(ctx, product.ID)
+		if err != nil || len(detail.Images) != count {
+			t.Fatalf("detail = %v, want %d images, err=%v", detail, count, err)
+		}
+		if count == 0 {
+			if products[0].PrimaryImage != nil {
+				t.Fatalf("empty gallery primary = %v", products[0].PrimaryImage)
+			}
+			return
+		}
+		if products[0].PrimaryImage == nil || *products[0].PrimaryImage != url ||
+			detail.Images[0].ID != id || !detail.Images[0].IsPrimary {
+			t.Fatalf("list/detail primary did not update: list=%v detail=%+v", products[0].PrimaryImage, detail.Images)
+		}
+	}
+	assertPrimary("", "", 0)
+	png := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	first, err := svc.UploadImage(ctx, product.ID, "first.png", png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPrimary(first.ID, first.URL, 1)
+	second, err := svc.UploadImage(ctx, product.ID, "second.png", png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPrimary(first.ID, first.URL, 2)
+	if _, err := svc.ReorderImages(ctx, product.ID, []string{second.ID, first.ID}); err != nil {
+		t.Fatal(err)
+	}
+	assertPrimary(second.ID, second.URL, 2)
+	if err := svc.DeleteImage(ctx, product.ID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertPrimary(first.ID, first.URL, 1)
+	if err := svc.DeleteImage(ctx, product.ID, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertPrimary("", "", 0)
 }

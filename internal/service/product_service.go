@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"ecommerce/server/internal/model"
 	"ecommerce/server/internal/repository"
 	"ecommerce/server/internal/storage"
@@ -289,8 +291,15 @@ func (s *ProductService) UploadImage(ctx context.Context, productID string, file
 
 	img, err := s.products.CreateImage(ctx, productID, url)
 	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			if cleanupErr := s.storage.Delete(ctx, key); cleanupErr != nil {
+				slog.Warn("image upload cleanup failed", "error", cleanupErr)
+			}
+		}
 		return nil, err
 	}
+	s.invalidateList(ctx)
+	s.invalidateDetail(ctx, productID)
 	return img, nil
 }
 
@@ -308,7 +317,42 @@ func (s *ProductService) DeleteImage(ctx context.Context, productID, imageID str
 	if err := s.storage.Delete(ctx, extractKey(img.URL)); err != nil {
 		return fmt.Errorf("%w: %v", ErrStorageFailure, err)
 	}
-	return s.products.DeleteImage(ctx, productID, imageID)
+	if err := s.products.DeleteImage(ctx, productID, imageID); err != nil {
+		return err
+	}
+	s.invalidateList(ctx)
+	s.invalidateDetail(ctx, productID)
+	return nil
+}
+
+// ReorderImages validates the requested order before the repository atomically
+// checks gallery membership and saves the positions and primary image.
+func (s *ProductService) ReorderImages(ctx context.Context, productID string, ids []string) ([]model.ProductImage, error) {
+	if ids == nil {
+		return nil, &ValidationError{Errors: []FieldError{{Field: "image_ids", Message: "Image IDs are required"}}}
+	}
+	ordered := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		var uuid pgtype.UUID
+		if err := uuid.Scan(id); err != nil {
+			return nil, &ValidationError{Errors: []FieldError{{Field: "image_ids", Message: "Each image ID must be a UUID"}}}
+		}
+		canonical := uuid.String()
+		if _, exists := seen[canonical]; exists {
+			return nil, &ValidationError{Errors: []FieldError{{Field: "image_ids", Message: "Image IDs must be unique"}}}
+		}
+		seen[canonical] = struct{}{}
+		ordered = append(ordered, canonical)
+	}
+
+	images, err := s.products.ReorderImages(ctx, productID, ordered)
+	if err != nil {
+		return nil, err
+	}
+	s.invalidateList(ctx)
+	s.invalidateDetail(ctx, productID)
+	return images, nil
 }
 
 var allowedImageExts = map[string]string{
