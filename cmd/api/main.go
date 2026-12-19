@@ -150,6 +150,8 @@ func main() {
 	mux.Handle("POST /admin/categories", adminRequired(http.HandlerFunc(categoryHandler.Create)))
 	mux.Handle("PUT /admin/categories/{id}", adminRequired(http.HandlerFunc(categoryHandler.Update)))
 	mux.Handle("DELETE /admin/categories/{id}", adminRequired(http.HandlerFunc(categoryHandler.Delete)))
+	mux.Handle("GET /admin/products", adminRequired(http.HandlerFunc(productHandler.ListAdmin)))
+	mux.Handle("GET /admin/products/{id}", adminRequired(http.HandlerFunc(productHandler.DetailAdmin)))
 	mux.Handle("POST /admin/products", adminRequired(http.HandlerFunc(productHandler.Create)))
 	mux.Handle("PUT /admin/products/{id}", adminRequired(http.HandlerFunc(productHandler.Update)))
 	mux.Handle("DELETE /admin/products/{id}", adminRequired(http.HandlerFunc(productHandler.Delete)))

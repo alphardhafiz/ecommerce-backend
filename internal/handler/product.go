@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"ecommerce/server/internal/model"
 	"ecommerce/server/internal/repository"
@@ -85,6 +89,32 @@ func (p *Product) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	respondProductList(w, products, total, page, limit)
+}
+
+func (p *Product) ListAdmin(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page := parsePositiveInt(q.Get("page"), 1)
+	limit := min(parsePositiveInt(q.Get("limit"), 12), 50)
+	status := strings.TrimSpace(q.Get("status"))
+	categoryID := q.Get("category_id")
+	var categoryUUID pgtype.UUID
+	if page-1 > math.MaxInt/limit ||
+		(status != "" && status != "active" && status != "inactive") ||
+		(categoryID != "" && categoryUUID.Scan(categoryID) != nil) {
+		respondError(w, http.StatusBadRequest, "Invalid query parameter", "INVALID_QUERY_PARAM", nil)
+		return
+	}
+
+	products, total, err := p.svc.ListAdmin(r.Context(), q.Get("search"), categoryID, status, limit, (page-1)*limit)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "Internal server error", "INTERNAL_ERROR", nil)
+		return
+	}
+	respondProductList(w, products, total, page, limit)
+}
+
+func respondProductList(w http.ResponseWriter, products []*model.Product, total int64, page, limit int) {
 	data := make([]map[string]any, 0, len(products))
 	for _, prod := range products {
 		data = append(data, productPublicPayload(prod))
@@ -113,6 +143,25 @@ func (p *Product) Detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	respondJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data":    productDetailPayload(product),
+	})
+}
+
+func (p *Product) DetailAdmin(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var productUUID pgtype.UUID
+	if err := productUUID.Scan(id); err != nil {
+		p.respondError(w, repository.ErrNotFound)
+		return
+	}
+
+	product, err := p.svc.GetAdminDetail(r.Context(), id)
+	if err != nil {
+		p.respondError(w, err)
+		return
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data":    productDetailPayload(product),

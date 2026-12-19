@@ -233,3 +233,47 @@ func seedServiceProduct(t *testing.T, svc *ProductService, name string, price, s
 	}
 	return p
 }
+
+func TestProductAdminReadsDoNotUsePublicCache(t *testing.T) {
+	svc, cache := testProductServiceWithCache(t)
+	ctx := context.Background()
+
+	active := seedServiceProduct(t, svc, "Admin cache isolation active", 10000, 1)
+	inactive := seedServiceProduct(t, svc, "Admin cache isolation inactive", 10000, 1)
+	t.Cleanup(func() {
+		for _, id := range []string{active.ID, inactive.ID} {
+			if err := svc.products.SoftDelete(ctx, id); err != nil {
+				t.Errorf("cleanup product: %v", err)
+			}
+		}
+	})
+	if _, err := svc.UpdateStatus(ctx, inactive.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	filter := ProductListFilter{Search: "Admin cache isolation", Limit: 12}
+	t.Cleanup(func() {
+		if err := cache.Delete(ctx, productListKey(filter), productDetailKey(inactive.ID)); err != nil {
+			t.Errorf("cleanup cache: %v", err)
+		}
+	})
+
+	public, total, err := svc.List(ctx, filter)
+	if err != nil || total != 1 || len(public) != 1 || public[0].ID != active.ID {
+		t.Fatalf("public listing = %v, total = %d, err = %v", public, total, err)
+	}
+	admin, total, err := svc.ListAdmin(ctx, filter.Search, "", "", 12, 0)
+	if err != nil || total != 2 || len(admin) != 2 {
+		t.Fatalf("admin listing = %v, total = %d, err = %v", admin, total, err)
+	}
+	detail, err := svc.GetAdminDetail(ctx, inactive.ID)
+	if err != nil || detail.IsActive {
+		t.Fatalf("admin detail = %v, err = %v", detail, err)
+	}
+	public, total, err = svc.List(ctx, filter)
+	if err != nil || total != 1 || len(public) != 1 || public[0].ID != active.ID {
+		t.Fatalf("public listing after admin read = %v, total = %d, err = %v", public, total, err)
+	}
+	if _, err := svc.GetDetail(ctx, inactive.ID); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("public inactive detail err = %v, want ErrNotFound", err)
+	}
+}

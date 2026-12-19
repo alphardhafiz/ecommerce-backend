@@ -188,6 +188,21 @@ func (s *ProductService) List(ctx context.Context, f ProductListFilter) ([]*mode
 	return products, total, nil
 }
 
+// ListAdmin reads the current catalog directly from the database. Public cache
+// entries exclude inactive products and must never contain admin results.
+func (s *ProductService) ListAdmin(ctx context.Context, search, categoryID, status string, limit, offset int) ([]*model.Product, int64, error) {
+	return s.products.ListAdmin(ctx, repository.ProductFilter{
+		Search:     search,
+		CategoryID: categoryID,
+		Limit:      limit,
+		Offset:     offset,
+	}, status)
+}
+
+func (s *ProductService) GetAdminDetail(ctx context.Context, id string) (*model.Product, error) {
+	return s.products.FindAdminByID(ctx, id)
+}
+
 // productListKey hashes the full filter so each unique query has its own
 // cache entry (PRD H.1).
 func productListKey(f ProductListFilter) string {

@@ -161,7 +161,22 @@ const publicProductColumns = `p.id, p.category_id, p.name, p.description, p.pric
 // category joined in and the total count for pagination meta. Empty filter
 // fields are ignored; sort defaults to newest.
 func (r *ProductRepo) ListPublic(ctx context.Context, f ProductFilter) ([]*model.Product, int64, error) {
-	where := `p.deleted_at IS NULL AND p.is_active = true`
+	return r.list(ctx, f, "active")
+}
+
+// ListAdmin returns all non-deleted products, optionally filtered by status.
+func (r *ProductRepo) ListAdmin(ctx context.Context, f ProductFilter, status string) ([]*model.Product, int64, error) {
+	return r.list(ctx, f, status)
+}
+
+func (r *ProductRepo) list(ctx context.Context, f ProductFilter, status string) ([]*model.Product, int64, error) {
+	where := `p.deleted_at IS NULL`
+	switch status {
+	case "active":
+		where += ` AND p.is_active = true`
+	case "inactive":
+		where += ` AND p.is_active = false`
+	}
 	args := []any{}
 	arg := func(v any) string {
 		args = append(args, v)
@@ -205,7 +220,7 @@ func (r *ProductRepo) ListPublic(ctx context.Context, f ProductFilter) ([]*model
 		FROM products p
 		LEFT JOIN categories c ON c.id = p.category_id
 		WHERE ` + where + `
-		ORDER BY ` + order + `
+		ORDER BY ` + order + `, p.id
 		LIMIT ` + arg(f.Limit) + ` OFFSET ` + arg(f.Offset)
 
 	rows, err := r.pool.Query(ctx, query, args...)
@@ -242,11 +257,24 @@ func scanPublicProduct(row rowScanner) (*model.Product, error) {
 // images. Returns ErrNotFound if the product is missing, inactive, or
 // soft-deleted (not visible publicly, PRD C.3).
 func (r *ProductRepo) FindPublicByID(ctx context.Context, id string) (*model.Product, error) {
-	row := r.pool.QueryRow(ctx,
-		`SELECT `+publicProductColumns+`
+	return r.findDetail(ctx, id, false)
+}
+
+// FindAdminByID returns a non-deleted product with category and images,
+// including inactive products.
+func (r *ProductRepo) FindAdminByID(ctx context.Context, id string) (*model.Product, error) {
+	return r.findDetail(ctx, id, true)
+}
+
+func (r *ProductRepo) findDetail(ctx context.Context, id string, includeInactive bool) (*model.Product, error) {
+	query := `SELECT ` + publicProductColumns + `
 		 FROM products p
 		 LEFT JOIN categories c ON c.id = p.category_id
-		 WHERE p.id = $1 AND p.deleted_at IS NULL AND p.is_active = true`, id)
+		 WHERE p.id = $1 AND p.deleted_at IS NULL`
+	if !includeInactive {
+		query += ` AND p.is_active = true`
+	}
+	row := r.pool.QueryRow(ctx, query, id)
 
 	p, err := scanPublicProduct(row)
 	if err != nil {
